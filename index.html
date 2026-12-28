@@ -138,25 +138,40 @@ const REAL='operace-trezor-2',store=()=>TEST?REAL+'-test':REAL;
 const save=()=>{try{localStorage.setItem(store(),JSON.stringify(S))}catch(e){}};
 const load=()=>{S=fresh();try{const o=JSON.parse(localStorage.getItem(store()));if(o&&o.step)S={...S,...o}}catch(e){}};
 const say=(el,t)=>{el.textContent=t;const c=el.closest('.card,.vault,.start');if(c&&t){c.classList.remove('shake');void c.offsetWidth;c.classList.add('shake')}};
-// Spojení party: telefony si přes ntfy.sh posílají jen kód agenta a číslo kroku, nikdy odpovědi. Bez signálu hra běží dál.
-const TOPIC='operace-trezor-q7x2mf9k4d',NET='https://ntfy.sh/',now=()=>Math.floor(Date.now()/1000);
-let team={},R=0,last='',live=false,es=null,conn=0,ct=0;const seen=new Set();
-const chan=()=>TOPIC+(TEST?'-test':''),st=c=>Math.max(team[c]??-1,S.step[c]??-1),lock=n=>n<4?0:n<7?1:n<8?2:3;
-function send(m,ch=chan(),n=0){if(TOPIC)fetch(NET+ch+'?firebase=no',{method:'POST',body:m}).then(r=>{if(!r.ok)throw 0}).catch(()=>{if(n<8)setTimeout(()=>send(m,ch,n+1),4000)})}
-function sync(){if(live)for(const c of D.order)if((S.step[c]||0)>(team[c]??0))fetch(NET+chan()+'?firebase=no',{method:'POST',body:`p ${c} ${S.step[c]} ${S.r||0}`}).catch(()=>{})}
-function net(){team={};R=0;last='';live=false;seen.clear();connect();refresh()}
-async function connect(){if(!TOPIC)return;const my=++conn,retry=t=>{if(my===conn){clearTimeout(ct);ct=setTimeout(connect,t)}};es?.close();es=null;clearTimeout(ct);
- try{const q=await fetch(NET+chan()+'/json?poll=1&since='+(last||'12h'));if(!q.ok)throw 0;const t=await q.text();if(my!==conn)return;const quiet=!live;
-  for(const l of t.split('\n'))if(l)try{recv(JSON.parse(l),quiet)}catch(e){}
-  live=true;refresh();sync();es=new EventSource(NET+chan()+'/sse?since='+(last||now()-20));es.onmessage=e=>{try{recv(JSON.parse(e.data))}catch(x){}};es.onerror=()=>{es?.close();retry(5000)}}catch(e){retry(8000)}}
-function recv(m,quiet){if((m.event&&m.event!=='message')||!m.id||seen.has(m.id))return;seen.add(m.id);last=m.id;const a=String(m.message||'').split(' ');
- if(a[0]==='reset'){if(m.time<R)return;R=m.time;team={};if(m.time>(S.r||0)){const had=Object.values(S.step).some(x=>x>0)||S.fin;if(had&&!(S.t0>m.time)){const me=S.me;S=fresh();S.r=m.time;S.me=me;if(me){S.step[me]=0;agent()}else show('login');toast('Hra začíná od nuly.')}else{S.r=m.time;save()}}refresh();setTimeout(sync,500);return}
- if(a[0]==='p'&&D.agents[a[1]]){if((+a[3]||0)<R)return;const c=a[1],n=Math.min(8,Math.max(0,a[2]|0)),old=st(c);if(n<=(team[c]??-1))return;team[c]=n;if(!quiet&&n>old)tell(c,old,n);refresh();return}
- if(a[0]==='open'&&a.length===6&&(+a[1]||0)>=R&&!S.fin){for(const[i,c]of D.order.entries())if(S.key[c])try{const w=mask(c,S.key[c],Uint8Array.from(atob(a[i+2]),x=>x.charCodeAt(0))),p=new TextDecoder().decode(w).split('|');
-   if(p.length===5&&D.order.every((z,j)=>hash('key'+z,p[j])===D.agents[z].key)&&hash('fin',p[4])===D.fin){D.order.forEach((z,j)=>S.vault[z]=p[j]);S.fin=p[4];save();toast('Trezor se otevírá!');vault();unlock();return}}catch(e){}
-  if(!quiet)toast('Trezor je otevřený!')}}
+// Spojení party: telefony si přes dva veřejné MQTT brokery posílají jen kód agenta a číslo kroku, nikdy odpovědi. Bez signálu hra běží dál.
+const TOPIC='operace-trezor-q7x2mf9k4d',HUBS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt'],now=()=>Math.floor(Date.now()/1000);
+let team={},R=0,opened=null,live=false,links=[];
+const chan=()=>TOPIC+(TEST?'-test':''),st=c=>Math.max(team[c]&&team[c].r>=R?team[c].n:-1,S.step[c]??-1),lock=n=>n<4?0:n<7?1:n<8?2:3;
+const bytes=t=>{const b=enc.encode(t);return[b.length>>8,b.length&255,...b]};
+function hub(url){let ws,ping,wait,again,on=false,pong=0,off=false,q=new Uint8Array(0);const h={
+  pub(t,m){if(on)raw(0x31,[...bytes(t),...enc.encode(m)])},own(){if(on)for(const c of D.order)if(S.step[c]>0)h.pub(chan()+'/p/'+c,S.step[c]+' '+(S.r||0))},
+  up:()=>on,stop(){off=true;on=false;clearInterval(ping);clearTimeout(wait);clearTimeout(again);try{ws.close()}catch(e){}},check(){if(!ws||ws.readyState>1){clearTimeout(again);open()}else if(on){pong=0;raw(0xC0,[]);setTimeout(()=>{if(!pong&&!off){try{ws.close()}catch(e){}lost(ws)}},3500)}}};
+ function raw(k,body){const l=[];let n=body.length;do{let d=n%128;n=n>>7;if(n)d|=128;l.push(d)}while(n);try{ws.send(new Uint8Array([k,...l,...body]))}catch(e){}}
+ function lost(w){if(w!==ws||off)return;ws=null;on=false;clearInterval(ping);clearTimeout(wait);clearTimeout(again);again=setTimeout(open,4000)}
+ function open(){if(off)return;q=new Uint8Array(0);let w;try{w=ws=new WebSocket(url,'mqtt')}catch(e){return}w.binaryType='arraybuffer';
+  w.onopen=()=>raw(0x10,[...bytes('MQTT'),4,2,0,40,...bytes('ot'+Math.random().toString(36).slice(2,12)+Math.random().toString(36).slice(2,8))]);
+  w.onclose=w.onerror=()=>lost(w);w.onmessage=e=>{if(w!==ws)return;const d=new Uint8Array(e.data),z=new Uint8Array(q.length+d.length);z.set(q);z.set(d,q.length);q=z;
+   for(;;){let i=1,n=0,m=1,x;if(q.length<2)return;do{if(i>=q.length)return;x=q[i++];n+=(x&127)*m;m*=128}while(x&128);if(q.length<i+n)return;const k=q[0]>>4,p=q.slice(i,i+n);q=q.slice(i+n);
+    if(k===2){if(p[1]){w.close();return}raw(0x82,[0,1,...bytes(chan()+'/#'),0]);ping=setInterval(()=>h.check(),25000)}
+    else if(k===9){wait=setTimeout(()=>{on=true;ready();h.own()},1500)}
+    else if(k===13)pong=1;
+    else if(k===3){const l=p[0]*256+p[1],dec=new TextDecoder();try{recv(dec.decode(p.slice(2,2+l)),dec.decode(p.slice(2+l)),!on)}catch(e){}}}}}
+ open();return h}
+const send=(t,m)=>links.forEach(l=>l.pub(t,m));
+function sync(){for(const l of links)l.own()}
+function net(){links.forEach(l=>l.stop());team={};R=0;opened=null;live=false;links=TOPIC?HUBS.map(hub):[];refresh()}
+function ready(){if(!live){live=true;refresh()}tryOpen()}
+function recv(t,m,quiet){const base=chan()+'/';if(!t.startsWith(base)||!m)return;t=t.slice(base.length);const a=m.split(' ');
+ if(t==='reset'){back(+a[0]||0);return}
+ if(t.startsWith('p/')&&D.agents[t.slice(2)]){const c=t.slice(2),n=Math.min(8,Math.max(0,a[0]|0)),r=+a[1]||0;if(r>R)back(r);const old=st(c),z=team[c];if(z&&(z.r>r||(z.r===r&&z.n>=n)))return;team[c]={n,r};if(!quiet&&r>=R&&n>old)tell(c,old,n);refresh();return}
+ if(t==='open'&&a.length===5){opened={r:+a[0]||0,p:a.slice(1)};if(live&&!quiet)tryOpen(true)}}
+// Reset z jiného telefonu: smaže postup, který vznikl před ním
+function back(T){if(T<=R||T>now()+600)return;R=T;if(T>(S.r||0)){const had=Object.values(S.step).some(x=>x>0)||S.fin;if(had&&!(S.t0>T)){const me=S.me;S=fresh();S.r=T;S.me=me;if(me){S.step[me]=0;agent()}else show('login');toast('Hra začíná od nuly.')}else{S.r=T;save();setTimeout(sync,300)}}refresh()}
+function tryOpen(loud){if(!opened||opened.r<R||S.fin)return;for(const[i,c]of D.order.entries())if(S.key[c])try{const p=new TextDecoder().decode(mask(c,S.key[c],Uint8Array.from(atob(opened.p[i]),x=>x.charCodeAt(0)))).split('|');
+  if(p.length===5&&D.order.every((z,j)=>hash('key'+z,p[j])===D.agents[z].key)&&hash('fin',p[4])===D.fin){D.order.forEach((z,j)=>S.vault[z]=p[j]);S.fin=p[4];save();toast('Trezor se otevírá!');vault();unlock();return}}catch(e){}
+ if(loud)toast('Trezor je otevřený!')}
 function mask(c,k,b){const h=sha(enc.encode('open|'+c+'|'+norm(k)));return b.map((x,i)=>x^h[i%32])}
-function shareOpen(){const all=enc.encode([...D.order.map(c=>S.vault[c]),S.fin].join('|'));send('open '+(S.r||0)+' '+D.order.map(c=>btoa(String.fromCharCode(...mask(c,S.vault[c],all)))).join(' '))}
+function shareOpen(){const all=enc.encode([...D.order.map(c=>S.vault[c]),S.fin].join('|'));send(chan()+'/open',(S.r||0)+' '+D.order.map(c=>btoa(String.fromCharCode(...mask(c,S.vault[c],all)))).join(' '))}
 function tell(c,old,n){const a=D.agents[c],f=c==='KON17'?'a':'',hit=x=>n>=x&&old<x;let t=hit(8)?`${a.name} získal${f} svůj klíč!`:hit(7)?`${a.name} otevřel${f} 2. zámek.`:hit(4)?`${a.name} otevřel${f} 1. zámek.`:hit(1)?`${a.name} je ve hře.`:'';
  if(hit(4)&&S.me&&D.agents[S.me].frm===c)t+=' Má pro tebe depeši.';if(hit(8)&&D.order.every(z=>st(z)>=8))t='Všechny čtyři klíče jsou venku. Sejděte se u trezoru!';if(t)toast(t)}
 let tt=0;function toast(t){const z=$('toast');z.hidden=true;void z.offsetWidth;z.textContent=t;z.hidden=false;clearTimeout(tt);tt=setTimeout(()=>z.hidden=true,7000)}
@@ -228,14 +243,14 @@ function bar(){$('bar').hidden=!TEST;if(!TEST)return;$('bar-a').innerHTML=D.orde
  $('bar-a').querySelectorAll('button').forEach(z=>z.onclick=()=>login(z.dataset.c));const n=S.step[S.me]??0;$('b-skip').disabled=S.view!=='agent'||n>6;$('b-reset').textContent='Resetovat všem'}
 function enterTest(){TEST=true;load();net();S.me?restore():login('KON17')}
 $('b-skip').onclick=()=>next();
-$('b-reset').onclick=e=>{const z=e.currentTarget;if(z.textContent==='Resetovat všem'){z.textContent='Opravdu smazat?';return}try{localStorage.removeItem(REAL);localStorage.removeItem(REAL+'-test')}catch(x){}send('reset',TOPIC);send('reset',TOPIC+'-test');S=fresh();S.r=0;login('KON17');toast('Resetováno. Ostatní telefony začnou od nuly, jakmile hru otevřou.')};
+$('b-reset').onclick=e=>{const z=e.currentTarget;if(z.textContent==='Resetovat všem'){z.textContent='Opravdu smazat?';return}try{localStorage.removeItem(REAL);localStorage.removeItem(REAL+'-test')}catch(x){}const T=Math.max(now(),R+1);S=fresh();S.r=R=T;team={};opened=null;send(TOPIC+'/reset',''+T);send(TOPIC+'-test/reset',''+T);login('KON17');toast(links.some(l=>l.up())?'Resetováno. Ostatní telefony začnou od nuly, jakmile hru otevřou.':'Smazáno jen tady, chybí spojení. Zkus reset znovu za chvíli.')};
 $('b-end').onclick=()=>{TEST=false;load();net();S.me=S.view==='login'?null:S.me;location.hash='';restore()};
 function restore(){if(S.view==='loot'&&S.fin)try{loot();show('loot');return}catch(e){}
  if(S.view==='vault')vault();else if(S.view!=='login'&&S.me&&D.agents[S.me])agent();else show('login')}
 const fromHash=()=>{const h=norm(location.hash);if(h==='GENERALKA'){if(!TEST)enterTest();return true}if(!D.agents[h])return false;if(TEST){TEST=false;load();net()}if(S.me===h&&S.view!=='login'){restore();return true}login(h);return true};
 addEventListener('hashchange',fromHash);
 function start(d){if(d?.T&&d.S){TEST=true;S={...S,...d.S};restore();net();return}load();if(d?.S)S={...S,...d.S};const t=norm(location.hash)==='GENERALKA';fromHash()||restore();if(!t)net()}
-if(TOPIC){setInterval(sync,15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)connect()});addEventListener('online',connect)}
+if(TOPIC){setInterval(()=>{if(D.order.some(c=>(S.step[c]||0)>(team[c]&&team[c].r>=R?team[c].n:0)))sync()},15000);const wake=()=>{if(!document.hidden)links.forEach(l=>l.check())};document.addEventListener('visibilitychange',wake);addEventListener('online',wake)}
 $('toast').onclick=()=>$('toast').hidden=true;
 const hot=window.claude?.hot;hot?.snapshot?.(()=>({S,T:TEST}));hot?.ready?hot.ready(start):start(hot?.data);
 }
